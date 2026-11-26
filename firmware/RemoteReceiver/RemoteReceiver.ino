@@ -2,13 +2,16 @@
 #include <BLEDevice.h>
 #include <BLESecurity.h>
 #include <Preferences.h>
+#include <esp_attr.h>
 #include <esp_log.h>
+#include <esp_system.h>
+#include <esp_task_wdt.h>
 #include <atomic>
 #include <vector>
 #include "ReceiverConfig.h"
 
 namespace {
-constexpr char kBuild[] = "0007";
+constexpr char kBuild[] = "0008";
 constexpr char kConfigNamespace[] = "remote-rx";
 constexpr char kTargetKey[] = "target";
 constexpr char kTargetCommand[] = "target";
@@ -23,6 +26,8 @@ const BLEUUID kVoiceTx("ab5e0002-5a21-4f05-bc7d-af01f617b664");
 const BLEUUID kVoiceRx("ab5e0003-5a21-4f05-bc7d-af01f617b664");
 const BLEUUID kVoiceControl("ab5e0004-5a21-4f05-bc7d-af01f617b664");
 constexpr uint32_t kPairingTimeout = 60000;
+// The SDK allows 30 seconds for a direct BLE connection to complete.
+constexpr uint32_t kBleProgressTimeoutSeconds = 40;
 constexpr int kPending = -1;
 constexpr int kIdle = -2;
 BLEAddress targetAddress(std::string("00:00:00:00:00:00"));
@@ -35,6 +40,57 @@ bool scanningEnabled = false;
 bool ready = false;
 uint16_t voiceTxHandle = 0;
 esp_gatt_write_type_t voiceWriteType = ESP_GATT_WRITE_TYPE_RSP;
+uint16_t notificationHandles[3]{};
+size_t notificationHandleCount = 0;
+
+enum class BleStage : uint32_t {
+  idle, initialize, scan, connect, authenticate, mtu, discovery,
+  subscribeKeys, subscribeControl, subscribeAudio, disconnect, removeBond,
+};
+RTC_NOINIT_ATTR volatile BleStage lastBleStage;
+#if defined(RECEIVER_TEST_STALL_CONNECT)
+constexpr uint32_t kTestStallMarker = 0x4353544c;
+RTC_NOINIT_ATTR volatile uint32_t testStallMarker;
+#endif
+
+const char* bleStageName(BleStage stage) {
+  switch (stage) {
+    case BleStage::initialize: return "initialize";
+    case BleStage::scan: return "scan";
+    case BleStage::connect: return "connect";
+    case BleStage::authenticate: return "authenticate";
+    case BleStage::mtu: return "mtu";
+    case BleStage::discovery: return "discovery";
+    case BleStage::subscribeKeys: return "subscribe_keys";
+    case BleStage::subscribeControl: return "subscribe_control";
+    case BleStage::subscribeAudio: return "subscribe_audio";
+    case BleStage::disconnect: return "disconnect";
+    case BleStage::removeBond: return "remove_bond";
+    case BleStage::idle: return "idle";
+  }
+  return "unknown";
+}
+
+class BleProgress {
+ public:
+  explicit BleProgress(BleStage stage) : watching(esp_task_wdt_add(nullptr) == ESP_OK) {
+    reached(stage);
+    if (!watching) Serial.println("BLE_WATCHDOG_FAILED reason=subscribe");
+  }
+
+  ~BleProgress() {
+    if (watching) esp_task_wdt_delete(nullptr);
+    lastBleStage = BleStage::idle;
+  }
+
+  void reached(BleStage stage) {
+    lastBleStage = stage;
+    if (watching) esp_task_wdt_reset();
+  }
+
+ private:
+  const bool watching;
+};
 
 enum class EventKind : uint8_t { keys, audio, control, connected, disconnected, passkey, auth };
 struct Event {
@@ -279,9 +335,20 @@ void gapEvent(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t* params) {
   }
 }
 
-bool waitForDisconnect() {
-  if (!linkConnected.load()) return true;
+void disconnectRemote(BleProgress& progress) {
+  if (!linkConnected.load()) return;
+  progress.reached(BleStage::disconnect);
+  const auto gattInterface = client->getGattcIf();
+  for (size_t index = 0; index < notificationHandleCount; ++index) {
+    esp_ble_gattc_unregister_for_notify(gattInterface, *targetAddress.getNative(),
+                                       notificationHandles[index]);
+  }
+  notificationHandleCount = 0;
   client->disconnect();
+}
+
+bool waitForDisconnect(BleProgress& progress) {
+  disconnectRemote(progress);
   const uint32_t start = millis();
   while (linkConnected.load() && millis() - start < 4000) {
     readCommands();
@@ -334,11 +401,13 @@ void beginPairing() {
   scanningEnabled = false;
   ready = false;
   Serial.printf("PAIRING_STARTED target=%s\n", target.c_str());
-  if (!waitForDisconnect()) {
+  BleProgress progress(BleStage::disconnect);
+  if (!waitForDisconnect(progress)) {
     pairingFailed("disconnect_timeout");
     return;
   }
   if (stopRequested) return;
+  progress.reached(BleStage::removeBond);
   if (const char* error = removeTargetBond()) {
     pairingFailed(error);
     return;
@@ -387,7 +456,8 @@ class ClientCallbacks : public BLEClientCallbacks {
   }
 } clientCallbacks;
 
-bool subscribe() {
+bool subscribe(BleProgress& progress) {
+  progress.reached(BleStage::discovery);
   auto* services = client->getServices();
   BLERemoteCharacteristic* tx = nullptr;
   BLERemoteCharacteristic* rx = nullptr;
@@ -400,8 +470,11 @@ bool subscribe() {
     // HID reports share a UUID, so enumerate by handle to retain every report.
     for (const auto& entry : *service->getCharacteristicsByHandle()) {
       auto* characteristic = entry.second;
-      if (entry.first == kKeysHandle && characteristic->canNotify()) {
+      if (!linkConnected.load()) return false;
+      if (!keysSubscribed && entry.first == kKeysHandle && characteristic->canNotify()) {
+        progress.reached(BleStage::subscribeKeys);
         characteristic->registerForNotify(receivedKeys);
+        notificationHandles[notificationHandleCount++] = characteristic->getHandle();
         keysSubscribed = true;
       }
       if (!voiceService) continue;
@@ -414,8 +487,13 @@ bool subscribe() {
   if (tx && (tx->canWrite() || tx->canWriteNoResponse()) &&
       rx && (rx->canNotify() || rx->canIndicate()) &&
       control && (control->canNotify() || control->canIndicate()) && linkConnected.load()) {
+    progress.reached(BleStage::subscribeControl);
     control->registerForNotify(receivedControl, control->canNotify());
+    notificationHandles[notificationHandleCount++] = control->getHandle();
+    if (!linkConnected.load()) return false;
+    progress.reached(BleStage::subscribeAudio);
     rx->registerForNotify(receivedAudio, rx->canNotify());
+    notificationHandles[notificationHandleCount++] = rx->getHandle();
     if (linkConnected.load()) {
       voiceTxHandle = tx->getHandle();
       voiceWriteType = tx->canWrite() ? ESP_GATT_WRITE_TYPE_RSP : ESP_GATT_WRITE_TYPE_NO_RSP;
@@ -426,6 +504,7 @@ bool subscribe() {
 
 void connectRemote() {
   Serial.println("SCANNING target=" + target);
+  BleProgress progress(BleStage::scan);
   BLEScan* scan = BLEDevice::getScan();
   BLEScanResults results = scan->start(4, false);
   bool found = false;
@@ -443,11 +522,22 @@ void connectRemote() {
   readCommands();
   if (!found || stopRequested || pairingRequested) return;
   authenticationResult.store(kPending);
+  progress.reached(BleStage::connect);
+#if defined(RECEIVER_TEST_STALL_CONNECT)
+  if (testStallMarker != kTestStallMarker) {
+    testStallMarker = kTestStallMarker;
+    Serial.println("BLE_TEST_STALL stage=connect");
+    while (true) delay(100);
+  }
+#endif
   if (!client->connect(targetAddress, addressType)) {
     Serial.println("CONNECT_FAILED");
     if (pairing) pairingFailed("connect_failed");
     return;
   }
+  progress.reached(BleStage::authenticate);
+  // Request encryption once, after OPEN has succeeded. The core's automatic
+  // CONNECT-time request stays disabled so it cannot race this request.
   esp_bd_addr_t address;
   memcpy(address, client->getPeerAddress().getNative(), sizeof(address));
   esp_err_t result = esp_ble_set_encryption(address, ESP_BLE_SEC_ENCRYPT);
@@ -467,12 +557,13 @@ void connectRemote() {
       else if (!linkConnected.load()) pairingFailed("remote_disconnected");
       else pairingFailed(auth == kPending ? "authentication_timeout" : "authentication_failed");
     }
-    if (linkConnected.load()) client->disconnect();
+    disconnectRemote(progress);
     return;
   }
   drainEvents();
+  progress.reached(BleStage::mtu);
   client->setMTU(kMaxNotification + 3);
-  ready = subscribe() && linkConnected.load();
+  ready = subscribe(progress) && linkConnected.load();
   if (ready) {
     Serial.printf("VOICE_AVAILABLE enabled=%u\n", voiceTxHandle != 0);
     Serial.printf("READY build=%s\n", kBuild);
@@ -480,7 +571,7 @@ void connectRemote() {
     pairing = false;
   } else {
     if (pairing) pairingFailed("subscription_failed");
-    if (linkConnected.load()) client->disconnect();
+    disconnectRemote(progress);
   }
 }
 }  // namespace
@@ -492,6 +583,14 @@ void setup() {
   Serial.setDebugOutput(false);
   delay(1500);
   Serial.println("BOOT RemoteReceiver build=" + String(kBuild));
+  const auto resetReason = esp_reset_reason();
+  if (resetReason == ESP_RST_TASK_WDT) {
+    Serial.printf("BLE_RECOVERED reason=watchdog stage=%s\n", bleStageName(lastBleStage));
+  }
+#if defined(RECEIVER_TEST_STALL_CONNECT)
+  if (resetReason == ESP_RST_POWERON) testStallMarker = 0;
+#endif
+  lastBleStage = BleStage::idle;
   Serial.println("Commands: target [MAC]=show or save target, p=re-pair, s=status, x=disconnect and stop, tx HEX=ATVV command");
   Preferences config;
   if (config.begin(kConfigNamespace, true)) {
@@ -509,8 +608,12 @@ void setup() {
     return;
   }
   targetAddress = BLEAddress(std::string(target.c_str()));
+  const esp_err_t watchdogResult = esp_task_wdt_init(kBleProgressTimeoutSeconds, true);
+  if (watchdogResult != ESP_OK) {
+    Serial.printf("BLE_WATCHDOG_FAILED reason=%s\n", esp_err_to_name(watchdogResult));
+  }
+  BleProgress progress(BleStage::initialize);
   BLEDevice::init(RECEIVER_DEVICE_NAME);
-  BLEDevice::setEncryptionLevel(ESP_BLE_SEC_ENCRYPT);
   BLEDevice::setSecurityCallbacks(&securityCallbacks);
   BLEDevice::setCustomGapHandler(gapEvent);
   security.setAuthenticationMode(ESP_LE_AUTH_BOND);
@@ -533,7 +636,10 @@ void loop() {
     if (pairing) pairingFailed("cancelled");
     scanningEnabled = false;
     ready = false;
-    if (linkConnected.load()) client->disconnect();
+    if (linkConnected.load()) {
+      BleProgress progress(BleStage::disconnect);
+      disconnectRemote(progress);
+    }
     Serial.println("SCANNING_STOPPED");
   } else if (pairingRequested) {
     beginPairing();
@@ -542,6 +648,9 @@ void loop() {
   if (!linkConnected.load()) {
     ready = false;
     voiceTxHandle = 0;
+    // Arduino unregisters the GATT application on a remote disconnect, which
+    // releases its notification table. Handles must not carry to the next app.
+    notificationHandleCount = 0;
     if (pairing && scanningEnabled && millis() - pairingStartedAt >= kPairingTimeout) {
       pairingFailed("target_not_found");
     }

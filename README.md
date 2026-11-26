@@ -97,12 +97,12 @@ arduino-cli upload --fqbn esp32:esp32:esp32c3:CDCOnBoot=cdc,FlashMode=dio,FlashF
 `p`、`s`、`x` 可用单个 ASCII 字符发送，允许以 CR/LF 结尾。串口日志逐行输出，其中 `ms` 为设备启动后的毫秒数，`handle` 和 `hex` 为十六进制。常用输出如下。
 
 ```text
-BOOT RemoteReceiver build=0007
+BOOT RemoteReceiver build=0008
 PAIRING_STARTED target=aa:bb:cc:dd:ee:ff
 VOICE_AVAILABLE enabled=1
-READY build=0007
+READY build=0008
 PAIRING_SUCCEEDED target=aa:bb:cc:dd:ee:ff
-STATUS build=0007 connected=1 authenticated=1 ready=1 pairing=0 voice=1
+STATUS build=0008 connected=1 authenticated=1 ready=1 pairing=0 voice=1
 REPORT ms=1234 handle=002b len=2 hex=0000
 TX_ACCEPTED len=6
 ATVV kind=control len=2 hex=0000
@@ -112,6 +112,8 @@ DISCONNECTED
 `PAIRING_FAILED reason=...` 表示本次配对失败，例如 `target_not_configured`（缺少目标地址）、`target_invalid`（地址格式错误）、`target_not_found`（未找到目标广播）或 `authentication_failed`（认证失败）。`PAIRING_BUSY` 表示已有配对任务。
 
 `VOICE_AVAILABLE` 表示当前连接发现了可读写的 ATVV 特征；`READY` 表示按键链路已就绪。`TX_ACCEPTED` 表示 BLE 协议栈接受写入请求，遥控器是否响应由主机通过 ATVV 通知判断。缓冲空间不足时会优先保留按键、控制与连接事件，`ATVV_DROPPED audio=N priority=N` 报告该次输出前累计丢弃的数量。
+
+BLE 阶段持续约 40 秒未返回时，接收器会自动重启，并输出 `BLE_RECOVERED reason=watchdog stage=...`。重启后保留已保存的目标地址和 BLE 绑定，继续扫描。遥控器休眠期间，正常扫描结束后会继续等待下一轮扫描。
 
 ### 音频二进制帧
 
