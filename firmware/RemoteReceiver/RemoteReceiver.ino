@@ -1,4 +1,7 @@
 #include <Arduino.h>
+#if CONFIG_IDF_TARGET_ESP32C3 && ARDUINO_USB_MODE && ARDUINO_USB_CDC_ON_BOOT
+#include "hal/usb_serial_jtag_ll.h"
+#endif
 #include <BLEDevice.h>
 #include <BLESecurity.h>
 #include <Preferences.h>
@@ -11,7 +14,7 @@
 #include "ReceiverConfig.h"
 
 namespace {
-constexpr char kBuild[] = "0008";
+constexpr char kBuild[] = "0009";
 constexpr char kConfigNamespace[] = "remote-rx";
 constexpr char kTargetKey[] = "target";
 constexpr char kTargetCommand[] = "target";
@@ -270,12 +273,31 @@ void handleTargetCommand(const char* line, size_t length, bool overflow) {
   ESP.restart();
 }
 
+// Native USB can retain unread OUT data without a pending RX interrupt.
+// Later packets then cannot reach HWCDC's software queue. Read queued bytes
+// first and recover stranded FIFO bytes; keep the ISR from reading concurrently.
+int readCommandByte() {
+#if CONFIG_IDF_TARGET_ESP32C3 && ARDUINO_USB_MODE && ARDUINO_USB_CDC_ON_BOOT
+  static portMUX_TYPE rxMux = portMUX_INITIALIZER_UNLOCKED;
+  uint8_t byte;
+  int result = -1;
+  portENTER_CRITICAL(&rxMux);
+  if (Serial.available() > 0) result = Serial.read();
+  else if (usb_serial_jtag_ll_read_rxfifo(&byte, 1) == 1) result = byte;
+  portEXIT_CRITICAL(&rxMux);
+  return result;
+#else
+  return Serial.available() > 0 ? Serial.read() : -1;
+#endif
+}
+
 void readCommands() {
   static char commandLine[3 + 2 * kMaxCommand];
   static size_t lineLength = 0;
   static bool overflow = false;
-  for (unsigned count = 0; count < 96 && Serial.available(); ++count) {
-    const int command = Serial.read();
+  for (unsigned count = 0; count < 96; ++count) {
+    const int command = readCommandByte();
+    if (command < 0) break;
     if (lineLength) {
       if (command == '\r' || command == '\n') {
         if (lineLength >= kTargetCommandLength &&
