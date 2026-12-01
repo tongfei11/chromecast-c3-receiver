@@ -34,6 +34,10 @@ target aa:bb:cc:dd:ee:ff
 | `uart0.merged.bin` | 板载或外接 USB 转 UART 桥接，默认 `115200` |
 | `usb.merged.bin` | 芯片原生 USB Serial/JTAG 接口 |
 
+**已实测板卡**：V1601 ESP32-C3 SuperMini 使用 `usb.merged.bin`（原生 USB Serial/JTAG）；AlphaPi Zero 使用 `uart0.merged.bin`。固件逻辑适用于相同接口的 ESP32-C3 开发板，不依赖这些板卡的额外外设。
+
+`v0.2.0`（构建 `0009`）修复原生 USB 命令无响应，并加入 BLE 操作卡住后的看门狗恢复。SuperMini 已实测按键和语音；长时间静置唤醒仍需持续验证。
+
 将 `<PORT>` 换成 ESP32-C3 的串口，将 `<FIRMWARE>` 换成下载的镜像文件名。以下命令使用 [esptool 4.x](https://docs.espressif.com/projects/esptool/en/release-v4/esp32c3/esptool/basic-commands.html#write-binary-data-to-flash-write-flash)。
 
 ```sh
